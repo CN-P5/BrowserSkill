@@ -84,6 +84,14 @@ fn dispatch(cli: Cli, format: Format) -> Result<(), CliError> {
             cli::install_skill::dispatch(args, output)
         }
         Command::Update(args) => cli::update::dispatch(args, format),
+        Command::Remote(cmd) => {
+            let output = if cli.flags.json {
+                Output::Json
+            } else {
+                Output::Human
+            };
+            cli::remote::dispatch(cmd, output)
+        }
         Command::Logs(cmd) => cli::logs::run(cli::logs::LogsArgs {
             follow: cmd.follow,
             lines: cmd.lines,

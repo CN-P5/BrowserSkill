@@ -49,6 +49,9 @@ pub struct AuthorizationStore {
     path: PathBuf,
 }
 
+/// 未指定租户时的默认归属。本地模式与历史数据都落在这个槽位。
+pub const DEFAULT_TENANT: &str = "t_default";
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     version: u32,
@@ -57,7 +60,44 @@ struct State {
     device_ttl: u64,
     renew_after: u64,
     pairings: BTreeMap<String, i64>,
+    /// CLI 用途的配对凭证（键为链接 secret 的哈希）。
+    ///
+    /// 与 `pairings` 分开存放而不是把后者改成结构体，是为了保持既有磁盘格式不变：
+    /// 旧快照里的 `pairings` 仍是 `{hash: 过期时间}`，新字段靠 `serde(default)` 兜底。
+    /// 同一 secret 在两表中各占一行，各自只能被消费一次。
+    #[serde(default)]
+    cli_pairings: BTreeMap<String, PendingCli>,
     devices: BTreeMap<String, Device>,
+    /// 远程 CLI 客户端凭证。与设备共用同一份快照，保证归属关系原子落盘。
+    #[serde(default)]
+    clients: BTreeMap<String, CliClient>,
+}
+
+/// 待 CLI 消费的配对凭证。
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingCli {
+    tenant: String,
+    expires_at: i64,
+    /// 同一链接的浏览器侧已激活时记录其 `browser_id`，供后到的 CLI 直接绑定。
+    /// 这是「浏览器先到」分支的唯一依据；「CLI 先到」由 `CliClient::pending_pair_hash` 补绑。
+    #[serde(default)]
+    browser_id: Option<String>,
+}
+
+/// 远程 CLI 客户端凭证。`token_hash` 为凭证哈希，原文不落盘。
+#[derive(Clone, Serialize, Deserialize)]
+struct CliClient {
+    tenant: String,
+    token_hash: String,
+    label: String,
+    expires_at: i64,
+    created_at: i64,
+    /// 已绑定的浏览器；`None` 表示浏览器尚未连上。
+    #[serde(default)]
+    browser_id: Option<String>,
+    /// 待补绑的配对链接哈希，补绑成功后清空。
+    #[serde(default)]
+    pending_pair_hash: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +108,9 @@ struct Device {
     label: String,
     expires_at: i64,
     renew_after: i64,
+    /// 租户归属。旧快照无此字段，按 [`DEFAULT_TENANT`] 解释。
+    #[serde(default)]
+    tenant: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,9 +121,30 @@ pub struct DeviceSummary {
     pub expires_at: String,
 }
 
+/// `bsk client list` 的展示项。不包含凭证或凭证哈希。
+#[derive(Debug, Serialize)]
+pub struct ClientSummary {
+    pub client_id: String,
+    pub tenant: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_id: Option<String>,
+    pub expires_at: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthorizationResponse {
+    /// 按 `action` 区分主体：`pair` 返回 `device_id`，`pair-cli` 返回 `client_id`。
+    ///
+    /// 字段名沿用 `device_id` 是为了不改动扩展端已有的反序列化形状；语义漂移由
+    /// `role` 缺省（阶段一不返回）承担，调用方按自己发起的 `action` 解释。
     pub device_id: String,
+    /// 仅 `pair-cli` 且浏览器已激活时返回。扩展端忽略该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_id: Option<String>,
+    /// 归属租户。`pair` 与 `pair-cli` 都会返回，供 CLI 展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     pub expires_at: String,
     pub renew_after: String,
     pub service_name: String,
@@ -99,6 +163,16 @@ pub struct AuthorizationRequest {
 pub struct AuthorizedDevice {
     pub device_id: String,
     pub browser_id: String,
+    pub tenant: String,
+}
+
+/// 通过 `/cli` 入口认证后的客户端身份。
+#[derive(Debug, Clone)]
+pub struct AuthorizedClient {
+    pub client_id: String,
+    pub tenant: String,
+    /// 尚未绑定浏览器时为 `None`。
+    pub browser_id: Option<String>,
 }
 
 /// Lightweight filesystem metadata snapshot used to detect edits/atomic
@@ -138,6 +212,38 @@ fn token() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// 去掉控制字符并截断到 100 个字符，与设备标签的既有处理保持一致。
+fn sanitize_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect()
+}
+
+/// 租户名的显示清洗：去控制字符，截断到 32 个字符。空串由调用方回退到默认值。
+fn sanitize_tenant(tenant: &str) -> String {
+    tenant
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(32)
+        .collect()
+}
+
+/// 在设备集合内分配一个新的 8 位十六进制 `browser_id`。
+fn allocate_browser_id(state: &State) -> String {
+    loop {
+        let candidate = format!("{:08x}", rand::random::<u32>());
+        if !state
+            .devices
+            .values()
+            .any(|device| device.browser_id == candidate)
+        {
+            return candidate;
+        }
+    }
 }
 
 impl AuthorizationStore {
@@ -242,7 +348,10 @@ impl AuthorizationStore {
             ensure!(
                 state.public_url.is_empty()
                     || state.public_url == config.public_url
-                    || (state.devices.is_empty() && state.pairings.is_empty()),
+                    || (state.devices.is_empty()
+                        && state.pairings.is_empty()
+                        && state.cli_pairings.is_empty()
+                        && state.clients.is_empty()),
                 "revoke existing grants before changing --public-url"
             );
             state.public_url = config.public_url.clone();
@@ -254,20 +363,44 @@ impl AuthorizationStore {
     }
 
     pub fn pair(&self) -> Result<String> {
+        self.pair_with_tenant(None)
+    }
+
+    /// 生成一条配对链接。
+    ///
+    /// 同一 secret 会同时写入 `pairings` 与 `cli_pairings`，供浏览器与 CLI 各消费一次；
+    /// 两者互不影响，顺序任意。`tenant` 为 `None` 时归入 [`DEFAULT_TENANT`]。
+    pub fn pair_with_tenant(&self, tenant: Option<&str>) -> Result<String> {
+        let tenant = tenant
+            .map(sanitize_tenant)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_TENANT.to_string());
         self.transaction(true, |state| {
             ensure!(
                 !state.public_url.is_empty(),
                 "start `bsk daemon start --mode server` before generating a pairing link"
             );
-            state.pairings.retain(|_, expiry| *expiry > now());
+            let timestamp = now();
+            state.pairings.retain(|_, expiry| *expiry > timestamp);
+            state
+                .cli_pairings
+                .retain(|_, pending| pending.expires_at > timestamp);
             ensure!(
-                state.pairings.len() < 100,
+                state.pairings.len() < 100 && state.cli_pairings.len() < 100,
                 "too many outstanding pairing links"
             );
             let credential = token();
-            state
-                .pairings
-                .insert(hash(&credential), now() + state.pairing_ttl as i64);
+            let expires_at = timestamp + state.pairing_ttl as i64;
+            let credential_hash = hash(&credential);
+            state.pairings.insert(credential_hash.clone(), expires_at);
+            state.cli_pairings.insert(
+                credential_hash,
+                PendingCli {
+                    tenant,
+                    expires_at,
+                    browser_id: None,
+                },
+            );
             Ok(format!("{}#{credential}", state.public_url))
         })
     }
@@ -295,6 +428,9 @@ impl AuthorizationStore {
         self.transaction(true, |state| {
             state.devices.clear();
             state.pairings.clear();
+            // 两张配对表与客户端凭据必须一起清空：否则「撤销全部」之后旧链接仍能换出新凭证。
+            state.cli_pairings.clear();
+            state.clients.clear();
             Ok(())
         })
     }
@@ -318,7 +454,7 @@ impl AuthorizationStore {
         );
         self.transaction(true, |state| {
             let timestamp = now();
-            let id = match request.action.as_str() {
+            let response = match request.action.as_str() {
                 "pair" => {
                     ensure!(
                         state
@@ -331,38 +467,89 @@ impl AuthorizationStore {
                         state.devices.len() < 1000,
                         "device limit reached; revoke unused grants"
                     );
-                    let id = uuid::Uuid::new_v4().simple().to_string();
-                    let browser_id = loop {
-                        let candidate = format!("{:08x}", rand::random::<u32>());
-                        if !state
-                            .devices
-                            .values()
-                            .any(|device| device.browser_id == candidate)
-                        {
-                            break candidate;
-                        }
-                    };
+                    let device_id = uuid::Uuid::new_v4().simple().to_string();
+                    let browser_id = allocate_browser_id(state);
+                    // 租户记录在同一条链接的 CLI 面上；CLI 面缺失时退回默认租户。
+                    let tenant = state
+                        .cli_pairings
+                        .get(&credential_hash)
+                        .map(|pending| pending.tenant.clone())
+                        .unwrap_or_else(|| DEFAULT_TENANT.to_string());
                     state.devices.insert(
-                        id.clone(),
+                        device_id.clone(),
                         Device {
-                            browser_id,
+                            browser_id: browser_id.clone(),
                             token_hash: next_hash,
                             previous_hash: None,
-                            label: request
-                                .label
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(100)
-                                .collect(),
+                            label: sanitize_label(&request.label),
                             expires_at: timestamp + state.device_ttl as i64,
                             renew_after: timestamp + state.renew_after as i64,
+                            tenant: Some(tenant.clone()),
                         },
                     );
+                    // 只消费浏览器那一行；CLI 面仍在 `cli_pairings` 中等待它自己的消费。
                     state.pairings.remove(&credential_hash);
-                    id
+                    // 浏览器先到：把 browser_id 记在同链接的 CLI 待办上，供后到的 CLI 直接绑定。
+                    if let Some(pending) = state.cli_pairings.get_mut(&credential_hash) {
+                        pending.browser_id = Some(browser_id.clone());
+                    }
+                    // CLI 先到：为等待中的客户端补绑。
+                    for client in state.clients.values_mut() {
+                        if client.pending_pair_hash.as_deref() == Some(credential_hash.as_str()) {
+                            client.browser_id = Some(browser_id.clone());
+                            client.pending_pair_hash = None;
+                        }
+                    }
+                    let device = &state.devices[&device_id];
+                    AuthorizationResponse {
+                        device_id,
+                        browser_id: Some(browser_id),
+                        tenant: Some(tenant),
+                        expires_at: date(device.expires_at),
+                        renew_after: date(device.renew_after),
+                        service_name: "BrowserSkill".into(),
+                    }
+                }
+                "pair-cli" => {
+                    let pending = state
+                        .cli_pairings
+                        .get(&credential_hash)
+                        .filter(|pending| pending.expires_at > timestamp)
+                        .cloned()
+                        .context("invalid authorization")?;
+                    ensure!(
+                        state.clients.len() < 1000,
+                        "client limit reached; revoke unused grants"
+                    );
+                    let client_id = uuid::Uuid::new_v4().simple().to_string();
+                    // 阶段一不提供客户端续期，因此 `renew_after` 与到期时间相同：到期需重新配对。
+                    let expires_at = timestamp + state.device_ttl as i64;
+                    let needs_binding = pending.browser_id.is_none();
+                    state.clients.insert(
+                        client_id.clone(),
+                        CliClient {
+                            tenant: pending.tenant,
+                            token_hash: next_hash,
+                            label: sanitize_label(&request.label),
+                            expires_at,
+                            created_at: timestamp,
+                            browser_id: pending.browser_id,
+                            pending_pair_hash: needs_binding.then(|| credential_hash.clone()),
+                        },
+                    );
+                    state.cli_pairings.remove(&credential_hash);
+                    let client = &state.clients[&client_id];
+                    AuthorizationResponse {
+                        device_id: client_id,
+                        browser_id: client.browser_id.clone(),
+                        tenant: Some(client.tenant.clone()),
+                        expires_at: date(client.expires_at),
+                        renew_after: date(client.expires_at),
+                        service_name: "BrowserSkill".into(),
+                    }
                 }
                 "renew" => {
-                    let (id, device) = state
+                    let (device_id, device) = state
                         .devices
                         .iter_mut()
                         .find(|(_, device)| {
@@ -379,17 +566,18 @@ impl AuthorizationStore {
                         device.expires_at = timestamp + state.device_ttl as i64;
                         device.renew_after = timestamp + state.renew_after as i64;
                     }
-                    id.clone()
+                    AuthorizationResponse {
+                        device_id: device_id.clone(),
+                        browser_id: Some(device.browser_id.clone()),
+                        tenant: device.tenant.clone(),
+                        expires_at: date(device.expires_at),
+                        renew_after: date(device.renew_after),
+                        service_name: "BrowserSkill".into(),
+                    }
                 }
                 _ => bail!("invalid authorization action"),
             };
-            let device = &state.devices[&id];
-            Ok(AuthorizationResponse {
-                device_id: id,
-                expires_at: date(device.expires_at),
-                renew_after: date(device.renew_after),
-                service_name: "BrowserSkill".into(),
-            })
+            Ok(response)
         })
     }
 
@@ -407,8 +595,54 @@ impl AuthorizationStore {
             Ok(AuthorizedDevice {
                 device_id: id.clone(),
                 browser_id: device.browser_id.clone(),
+                tenant: device
+                    .tenant
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_TENANT.to_string()),
             })
         })
+    }
+
+    /// 校验一条 CLI 客户端凭证。用于 `/cli` 入口的 L0 认证。
+    pub fn authenticate_client(&self, credential: &str) -> Result<AuthorizedClient> {
+        ensure!(valid_token(credential), "invalid authorization");
+        let credential_hash = hash(credential);
+        self.transaction(false, |state| {
+            let (id, client) = state
+                .clients
+                .iter()
+                .find(|(_, client)| {
+                    client.token_hash == credential_hash && client.expires_at > now()
+                })
+                .context("invalid authorization")?;
+            Ok(AuthorizedClient {
+                client_id: id.clone(),
+                tenant: client.tenant.clone(),
+                browser_id: client.browser_id.clone(),
+            })
+        })
+    }
+
+    /// 列出已登记的 CLI 客户端，供 `bsk client list` 使用。不返回凭证。
+    pub fn clients(&self) -> Result<Vec<ClientSummary>> {
+        self.transaction(false, |state| {
+            Ok(state
+                .clients
+                .iter()
+                .map(|(id, client)| ClientSummary {
+                    client_id: id.clone(),
+                    tenant: client.tenant.clone(),
+                    label: client.label.clone(),
+                    browser_id: client.browser_id.clone(),
+                    expires_at: date(client.expires_at),
+                })
+                .collect())
+        })
+    }
+
+    /// 撤销单个 CLI 客户端。返回是否确实删除了记录。
+    pub fn revoke_client(&self, client_id: &str) -> Result<bool> {
+        self.transaction(true, |state| Ok(state.clients.remove(client_id).is_some()))
     }
 
     pub fn is_authorized(&self, device_id: &str) -> bool {
@@ -660,5 +894,179 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(400));
         drop(lock);
         assert!(store.pair().is_ok());
+    }
+
+    #[test]
+    fn a_pairing_link_serves_browser_and_cli_once_each() {
+        let (_home, store) = setup();
+        let link = pairing(&store);
+        let browser_token = token();
+        let client_token = token();
+
+        let device = store
+            .exchange(&link, request("pair", &browser_token))
+            .unwrap();
+        let client = store
+            .exchange(&link, request("pair-cli", &client_token))
+            .unwrap();
+        // 同一链接的两种消费绑定到同一个浏览器。
+        assert_eq!(client.browser_id, device.browser_id);
+        assert_eq!(client.device_id.len(), 32);
+
+        // 每种角色只消费一次。
+        assert!(store.exchange(&link, request("pair", &token())).is_err());
+        assert!(
+            store
+                .exchange(&link, request("pair-cli", &token()))
+                .is_err()
+        );
+
+        // 两条凭证各自有效。
+        let authorized_device = store.authenticate(&browser_token).unwrap();
+        assert_eq!(authorized_device.device_id, device.device_id);
+        let authorized_client = store.authenticate_client(&client_token).unwrap();
+        assert_eq!(authorized_client.client_id, client.device_id);
+        assert_eq!(authorized_client.browser_id, device.browser_id);
+        assert_eq!(authorized_client.tenant, DEFAULT_TENANT);
+    }
+
+    #[test]
+    fn a_cli_that_arrives_first_is_bound_when_the_browser_pairs() {
+        let (_home, store) = setup();
+        let link = pairing(&store);
+        let client_token = token();
+
+        let client = store
+            .exchange(&link, request("pair-cli", &client_token))
+            .unwrap();
+        assert!(client.browser_id.is_none(), "浏览器尚未激活时不应有归属");
+        assert!(
+            store
+                .authenticate_client(&client_token)
+                .unwrap()
+                .browser_id
+                .is_none()
+        );
+
+        let device = store.exchange(&link, request("pair", &token())).unwrap();
+        let bound = store.authenticate_client(&client_token).unwrap();
+        assert_eq!(bound.browser_id, device.browser_id);
+        assert_eq!(store.clients().unwrap()[0].browser_id, device.browser_id);
+    }
+
+    #[test]
+    fn a_tenant_scoped_link_carries_the_tenant_to_both_roles() {
+        let (_home, store) = setup();
+        let link = store
+            .pair_with_tenant(Some("acme"))
+            .unwrap()
+            .rsplit_once('#')
+            .unwrap()
+            .1
+            .to_owned();
+        let browser_token = token();
+        let client_token = token();
+
+        store
+            .exchange(&link, request("pair", &browser_token))
+            .unwrap();
+        store
+            .exchange(&link, request("pair-cli", &client_token))
+            .unwrap();
+
+        assert_eq!(store.authenticate(&browser_token).unwrap().tenant, "acme");
+        assert_eq!(
+            store.authenticate_client(&client_token).unwrap().tenant,
+            "acme"
+        );
+        assert_eq!(store.clients().unwrap()[0].tenant, "acme");
+    }
+
+    #[test]
+    fn a_snapshot_written_before_client_grants_still_loads() {
+        let home = tempfile::tempdir().unwrap();
+        let store = AuthorizationStore::at_home(home.path());
+        // 0.6.0 及更早版本写出的形状：没有 cli_pairings 与 clients，也没有 device.tenant。
+        fs::write(
+            &store.path,
+            r#"{"version":1,"public_url":"wss://browser.example/extension",
+                "pairing_ttl":300,"device_ttl":7776000,"renew_after":2592000,
+                "pairings":{},"devices":{}}"#,
+        )
+        .unwrap();
+
+        assert!(store.is_configured().unwrap());
+        let link = store.pair().unwrap().rsplit_once('#').unwrap().1.to_owned();
+        let response = store
+            .exchange(&link, request("pair-cli", &token()))
+            .unwrap();
+        assert_eq!(response.browser_id, None);
+    }
+
+    #[test]
+    fn revoke_all_clears_clients_and_both_pairing_tables() {
+        let (_home, store) = setup();
+        let unused = pairing(&store);
+        let used = pairing(&store);
+        let client_token = token();
+        store.exchange(&used, request("pair", &token())).unwrap();
+        store
+            .exchange(&used, request("pair-cli", &client_token))
+            .unwrap();
+
+        store.revoke_all().unwrap();
+
+        assert!(store.clients().unwrap().is_empty());
+        assert!(store.authenticate_client(&client_token).is_err());
+        // 未消费的链接与已消费链接都不应再换出新凭证。
+        assert!(
+            store
+                .exchange(&unused, request("pair-cli", &token()))
+                .is_err()
+        );
+        assert!(store.exchange(&unused, request("pair", &token())).is_err());
+        assert!(store.exchange(&used, request("pair", &token())).is_err());
+    }
+
+    #[test]
+    fn an_expired_link_rejects_both_roles() {
+        let (_home, store) = setup();
+        let link = pairing(&store);
+        store
+            .transaction(true, |state| {
+                state.pairings.insert(hash(&link), now() - 1);
+                if let Some(pending) = state.cli_pairings.get_mut(&hash(&link)) {
+                    pending.expires_at = now() - 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(store.exchange(&link, request("pair", &token())).is_err());
+        assert!(
+            store
+                .exchange(&link, request("pair-cli", &token()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn revoking_a_client_does_not_touch_its_browser() {
+        let (_home, store) = setup();
+        let link = pairing(&store);
+        let browser_token = token();
+        let client_token = token();
+        let device = store
+            .exchange(&link, request("pair", &browser_token))
+            .unwrap();
+        let client = store
+            .exchange(&link, request("pair-cli", &client_token))
+            .unwrap();
+
+        assert!(store.revoke_client(&client.device_id).unwrap());
+        assert!(!store.revoke_client(&client.device_id).unwrap());
+        assert!(store.authenticate_client(&client_token).is_err());
+        assert!(store.authenticate(&browser_token).is_ok());
+        assert!(store.is_authorized(&device.device_id));
     }
 }

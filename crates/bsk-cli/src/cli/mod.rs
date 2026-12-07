@@ -40,6 +40,7 @@ pub mod recipe;
 pub mod record;
 pub mod record_recovery;
 pub mod record_state;
+pub mod remote;
 pub mod render_error;
 pub mod screenshot;
 pub mod scroll;
@@ -176,6 +177,10 @@ pub enum Command {
     /// Install the browser-skill agent skill into local agent harnesses.
     #[command(name = "install-skill")]
     InstallSkill(InstallSkillArgs),
+
+    /// Configure a remote gateway endpoint with a pairing link.
+    #[command(subcommand)]
+    Remote(remote::RemoteCmd),
 
     /// Check for and install bsk CLI updates.
     Update(UpdateArgs),
