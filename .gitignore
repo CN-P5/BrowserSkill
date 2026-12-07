@@ -12,6 +12,9 @@ dist/
 # Git worktrees
 .worktrees/
 
+# Agent workspace metadata
+.workbuddy/
+
 # Logs
 *.log
 

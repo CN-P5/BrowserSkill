@@ -272,6 +272,24 @@ bsk session start --browser "工作账号" --no-focus --json
 
 内置服务端支持设备配对、续期和撤销授权。`bsk upload` 和 `bsk download` 文件传输命令仍仅支持本地模式。经过授权的视频导出可以写入 CLI 所在计算机，包括远程服务器；扩展中的“另存为 MP4”写入浏览器所在计算机。详见[远程连接指南](docs/remote-extension-connection.md)。
 
+### 把同一条配对链接交给 CLI
+
+服务端模式下，每台浏览器对应一条配对链接。这条链接现在承载两个角色：扩展消费它以登记设备，CLI 也可以消费它一次，换取绑定到同一台浏览器的凭证。两种角色各自最多消费一次，顺序任意，互不影响。
+
+```sh
+# 在服务器上
+bsk daemon pair
+
+# 在 CLI 所在机器：从标准输入读入链接，避免密钥进入 shell 历史
+bsk remote login --stdin
+bsk remote status
+bsk remote logout
+```
+
+`bsk remote login` 只把 `#` 之后的片段发给 `https://HOST/PATH/authorize`，不会带进 WebSocket 握手；返回的凭证写入 `~/.bsk/remote.json`（`0600` 权限），且不会打印到终端。链接 5 分钟后过期，过期、已使用或格式错误的链接统一以 `invalid authorization` 兜底失败。
+
+**预览状态。** 本次发布只覆盖凭证的签发与本地保存。让 CLI 直连远程 daemon 的 `/cli` WebSocket 端点尚未接通，因此业务命令仍然只连接本地 daemon。完整目标形态（租户内浏览器归属 + 按调用方授权）见[多租户网关设计](docs/multi-tenant-gateway.md)。
+
 ## 浏览器控制与隐私
 
 新任务默认启用共享控制。BrowserSkill 会观察受控标签页中的页面变化和受支持的手动活动，让 Agent 在你编辑时让出控制权，并在再次操作前同步状态。即使调试、审计和视频录制均关闭，这种协调仍会进行。你可以通过任务的手动接管与恢复功能决定何时继续。[共享控制指南](crates/bsk-cli/skill/references/cooperation.md)

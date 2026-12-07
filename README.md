@@ -279,6 +279,24 @@ Keep the browser and its logins on your computer while the agent, CLI, and daemo
 
 The built-in server supports device pairing, renewal, and revocation. The `bsk upload` and `bsk download` file-transfer commands remain local-only. Authorized video exports can write to the CLI machine, including a remote server; Save MP4 as in the extension writes to the browser computer. [Remote connection guide](docs/remote-extension-connection.md)
 
+### Hand the same pairing link to a CLI
+
+A server-mode daemon issues one pairing link per browser. That link carries two roles: the extension consumes it to register the device, and a CLI can consume it once to obtain a credential bound to the same browser. Each role is consumed at most once, in either order, and neither invalidates the other.
+
+```sh
+# On the server
+bsk daemon pair
+
+# On the CLI machine — read the link from stdin so it stays out of shell history
+bsk remote login --stdin
+bsk remote status
+bsk remote logout
+```
+
+`bsk remote login` sends only the `#` fragment to `https://HOST/PATH/authorize`, never to the WebSocket handshake, and stores the returned credential in `~/.bsk/remote.json` with `0600` permissions without printing it. The link expires after five minutes; an expired, already-used, or malformed link fails closed with `invalid authorization`.
+
+**Preview status.** This release covers credential issuance and storage. The `/cli` WebSocket endpoint that lets a CLI drive a remote daemon is not wired yet, so business commands still connect to a local daemon only. The intended end state — tenant-scoped browser ownership and per-caller authorization — is described in the [multi-tenant gateway design](docs/multi-tenant-gateway.md).
+
 ## Browser control and privacy
 
 By default, an Agent Window shares the selected profile's login state; **it is not a separate account or security sandbox**. Agents can act with the permissions of the signed-in websites, so choose the tasks and agent you trust.
